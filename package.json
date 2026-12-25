@@ -1,0 +1,43 @@
+{
+  "name": "p-and-no",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "node scripts/build.mjs",
+    "start": "node server/index.mjs",
+    "test": "node node_modules/vitest/vitest.mjs run",
+    "test:omr": "node scripts/smoke-omr.mjs",
+    "setup:omr": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-omr.ps1"
+  },
+  "dependencies": {
+    "@tonejs/midi": "^2.0.28",
+    "express": "^5.2.1",
+    "fflate": "^0.8.2",
+    "lucide-react": "^0.468.0",
+    "multer": "^2.0.2",
+    "opensheetmusicdisplay": "^1.9.7",
+    "pdfjs-dist": "^6.5.438",
+    "pitchy": "^4.1.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.19.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.1",
+    "jsdom": "^29.1.1",
+    "pdfkit": "^0.21.0",
+    "svg-to-pdfkit": "^0.1.8",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "tar": "8.2.1"
+  }
+}

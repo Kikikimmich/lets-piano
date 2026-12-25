@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+.omr/
+.data/
+test-results/
+tmp/
+*.log
+*.tsbuildinfo
