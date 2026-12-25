@@ -22,8 +22,9 @@ export default function ScoreView({score, beat, zoom, follow, onError}: {score: 
       if (disposed || !display.IsReadyToRender()) return;
       try {
         display.Zoom = zoom; display.render(); display.cursor.reset();
+        const target=score.groups[Math.max(0,score.groups.findLastIndex(g=>g.beat<=currentBeat.current+.001))].beat;
         let limit = 20000;
-        while (!display.cursor.Iterator.EndReached && display.cursor.Iterator.CurrentSourceTimestamp.RealValue * 4 < currentBeat.current - .001 && limit-- > 0) display.cursor.next();
+        while (!display.cursor.Iterator.EndReached && display.cursor.Iterator.CurrentSourceTimestamp.RealValue * 4 < target - .001 && limit-- > 0) display.cursor.next();
         display.cursor.show();
       } catch (e) { errorCallback.current(`乐谱渲染失败：${String(e)}`); }
     };
@@ -38,9 +39,10 @@ export default function ScoreView({score, beat, zoom, follow, onError}: {score: 
     if (!display?.IsReadyToRender() || loading) return;
     try {
       const cursor = display.cursor;
-      if (cursor.Iterator.EndReached || cursor.Iterator.CurrentSourceTimestamp.RealValue * 4 > beat + .001) cursor.reset();
+      const target=score.groups[Math.max(0,score.groups.findLastIndex(g=>g.beat<=beat+.001))].beat;
+      if (cursor.Iterator.EndReached || cursor.Iterator.CurrentSourceTimestamp.RealValue * 4 > target + .001) cursor.reset();
       let limit = 20000;
-      while (!cursor.Iterator.EndReached && cursor.Iterator.CurrentSourceTimestamp.RealValue * 4 < beat - .001 && limit-- > 0) cursor.next();
+      while (!cursor.Iterator.EndReached && cursor.Iterator.CurrentSourceTimestamp.RealValue * 4 < target - .001 && limit-- > 0) cursor.next();
       cursor.show();
       if (follow && cursor.cursorElement) {
         const el = cursor.cursorElement;
@@ -51,6 +53,6 @@ export default function ScoreView({score, beat, zoom, follow, onError}: {score: 
         }
       }
     } catch { /* cursor can be rebuilding during resize */ }
-  }, [beat, loading, follow]);
+  }, [beat, loading, follow, score]);
   return <div className="notation-wrap">{loading && <div className="notation-loading">正在排版乐谱…</div>}<div ref={container} className="notation" aria-label="钢琴双行五线谱" /></div>;
 }

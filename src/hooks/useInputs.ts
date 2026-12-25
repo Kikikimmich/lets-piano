@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { PitchDetector } from 'pitchy';
 
 export type InputNote = { midi: number; velocity: number; cents: number; source: 'midi' | 'mic' | 'keyboard' };
-export function useMidi(onNote: (note: InputNote) => void, onOff: (midi: number) => void) {
+export function useMidi(onNote: (note: InputNote) => void, onOff: (midi: number, sustained?: boolean) => void) {
   const [devices, setDevices] = useState<{id: string; name: string}[]>([]);
   const [selected, setSelected] = useState('');
   const [connected, setConnected] = useState(false);
@@ -10,6 +10,7 @@ export function useMidi(onNote: (note: InputNote) => void, onOff: (midi: number)
   const access = useRef<MIDIAccess | null>(null);
   const callbacks = useRef({onNote, onOff}); callbacks.current = {onNote, onOff};
   const selectRef = useRef('');
+  const boundInput = useRef<MIDIInput | null>(null);
   const held = useRef(new Set<number>());
   const sustained = useRef(new Set<number>());
   const pedal = useRef(false);
@@ -18,7 +19,10 @@ export function useMidi(onNote: (note: InputNote) => void, onOff: (midi: number)
     held.current.clear(); sustained.current.clear(); pedal.current = false;
   }, []);
   const bind = useCallback((id: string) => {
+    const next=access.current?.inputs.get(id) || null;
+    if (next===boundInput.current && id===selectRef.current) return;
     release();
+    boundInput.current=next;
     access.current?.inputs.forEach(input => {
       input.onmidimessage = input.id === id ? event => {
         const [command, key, velocity] = event.data || [];
@@ -28,10 +32,15 @@ export function useMidi(onNote: (note: InputNote) => void, onOff: (midi: number)
           callbacks.current.onNote({midi: key, velocity: velocity / 127, cents: 0, source: 'midi'});
         } else if (type === 0x80 || (type === 0x90 && velocity === 0)) {
           held.current.delete(key);
-          if (pedal.current) sustained.current.add(key); else callbacks.current.onOff(key);
+          if (pedal.current) sustained.current.add(key);
+          callbacks.current.onOff(key,pedal.current);
         } else if (type === 0xb0 && key === 64) {
           pedal.current = velocity >= 64;
           if (!pedal.current) { sustained.current.forEach(n => callbacks.current.onOff(n)); sustained.current.clear(); }
+        } else if (type === 0xb0 && (key===120 || key===123)) {
+          release();
+        } else if (type === 0xb0 && key===121) {
+          pedal.current=false; sustained.current.forEach(n=>callbacks.current.onOff(n)); sustained.current.clear();
         }
       } : null;
     });
@@ -40,6 +49,7 @@ export function useMidi(onNote: (note: InputNote) => void, onOff: (midi: number)
   const refresh = useCallback(() => {
     const list = [...(access.current?.inputs.values() || [])].filter(d => d.state === 'connected').map(d => ({id: d.id, name: d.name || 'MIDI 键盘'}));
     setDevices(list);
+    if (list.length) setError('');
     const id = list.some(d => d.id === selectRef.current) ? selectRef.current : list[0]?.id || '';
     bind(id);
   }, [bind]);

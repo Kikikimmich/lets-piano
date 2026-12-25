@@ -4,9 +4,11 @@ import type { LucideIcon } from 'lucide-react';
 import ScoreView from './components/ScoreView';
 import Piano from './components/Piano';
 import { PianoAudio } from './lib/audio';
+import type { PianoLoadState } from './lib/audio';
 import { exerciseXml } from './lib/exercise';
 import { matchGroup, noteName, parseScore, readMusicXml } from './lib/score';
 import type { Score } from './lib/score';
+import { ScoreTransport } from './lib/transport';
 import { useMicrophone, useMidi } from './hooks/useInputs';
 import type { InputNote } from './hooks/useInputs';
 
@@ -27,6 +29,9 @@ export default function App() {
   const [modal, setModal] = useState<'upload' | 'help' | 'settings' | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [playing, setPlaying] = useState(false), [beat, setBeat] = useState(0), [tempo, setTempo] = useState(80);
+  const [pianoState, setPianoState] = useState<PianoLoadState>({status:'idle', loaded:0, total:0});
+  const [startingAudio, setStartingAudio] = useState(false);
+  const playRequest = useRef(0), monitorRequest = useRef(0);
   const [follow, setFollow] = useState(true), [loop, setLoop] = useState(false), [metronome, setMetronome] = useState(false);
   const [mode, setMode] = useState<'listen' | 'practice'>('listen');
   const [hand, setHand] = useState<'both' | 'right' | 'left'>('both');
@@ -41,6 +46,7 @@ export default function App() {
   const [fullscreen, setFullscreen] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null), workspace = useRef<HTMLDivElement>(null), dialog = useRef<HTMLElement>(null);
   const audio = useRef(new PianoAudio());
+  const sequencer = useRef<ScoreTransport | null>(null);
   const groupIndex = useRef(0), recent = useRef(new Map<number, number>()), held = useRef(new Set<number>());
   const stats = useRef({hits: 0, attempts: 0}), transport = useRef({beat: 0, started: 0, startBeat: 0});
   const running = useRef(false), uploadedJob = useRef(0), saveSessionRef = useRef<() => void>(() => {});
@@ -54,6 +60,11 @@ export default function App() {
   useEffect(() => { try { localStorage.setItem('pno-library', JSON.stringify(library)); } catch { notify('乐谱暂未保存', '浏览器存储空间不足，请导出 MusicXML 备份。', true); } }, [library, notify]);
   useEffect(() => { localStorage.setItem('pno-sessions', JSON.stringify(sessions)); }, [sessions]);
   useEffect(() => { audio.current.setVolume(volume); }, [volume]);
+  useEffect(() => {
+    const unsubscribe = audio.current.subscribe(setPianoState);
+    void audio.current.preload().catch(() => { /* The sound status offers retry. */ });
+    return unsubscribe;
+  }, []);
   useEffect(() => {
     if (!modal) return;
     const previous = document.activeElement as HTMLElement | null;
@@ -77,7 +88,7 @@ export default function App() {
   const groupAt = Math.max(0, score.groups.findLastIndex(g => g.beat <= beat + .001));
   const currentGroup = score.groups[groupAt];
   const expected = new Set(currentGroup?.notes.filter(n => hand === 'both' || n.hand === (hand === 'right' ? 1 : 2)).map(n => n.midi));
-  const playbackActive = new Set(playing && mode === 'listen' ? score.notes.filter(n => n.beat <= beat && n.beat + n.duration > beat).map(n => n.midi) : []);
+  const playbackActive = new Set(playing && mode === 'listen' ? score.notes.filter(n => n.beat <= beat && n.beat + n.duration > beat && (hand==='both' || n.hand===(hand==='right'?1:2))).map(n => n.midi) : []);
   const allActive = new Set([...active, ...playbackActive]);
   const durationSeconds = score.beats * 60 / tempo;
   const formatTime = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
@@ -90,29 +101,40 @@ export default function App() {
     stats.current = {hits: 0, attempts: 0};
   }, []);
   saveSessionRef.current = saveSession;
-  const pause = useCallback(() => { running.current = false; setPlaying(false); audio.current.stop(); }, []);
+  const pause = useCallback(() => {
+    playRequest.current++; monitorRequest.current++; setStartingAudio(false);
+    if (sequencer.current?.running) { sequencer.current.pause(); transport.current.beat=sequencer.current.beat; setBeat(sequencer.current.beat); }
+    sequencer.current=null; running.current=false; setPlaying(false); audio.current.stopPlayback();
+  }, []);
   const seek = useCallback((b: number) => {
     const target = Math.max(0, Math.min(state.current.score.beats, b));
-    transport.current = {beat: target, startBeat: target, started: performance.now()};
+    transport.current = {beat: target, startBeat: target, started: audio.current.now()};
+    sequencer.current?.seek(target);
     groupIndex.current = Math.max(0, state.current.score.groups.findIndex(g => g.beat >= target - .001));
-    setBeat(target); recent.current.clear(); setFeedback('idle'); audio.current.stop();
+    setBeat(target); recent.current.clear(); setFeedback('idle');
   }, []);
   const reset = useCallback(() => { pause(); seek(0); saveSession(); setHits(0); setAttempts(0); setPracticeStarted(false); }, [pause, seek, saveSession]);
   const onNote = useCallback((note: InputNote) => {
     const s = state.current;
     if (note.source === 'midi' && s.inputMode !== 'midi') return;
     held.current.add(note.midi); setActive(new Set(held.current)); setLatest(note);
-    if (s.monitor && note.source !== 'mic') { void audio.current.ready().then(() => audio.current.noteOn(note.midi, note.velocity)); }
+    if (s.monitor && note.source !== 'mic') {
+      const request = monitorRequest.current;
+      void audio.current.ready().then(() => {
+        if (request === monitorRequest.current && held.current.has(note.midi) && state.current.monitor) audio.current.noteOn(note.midi, note.velocity);
+      }).catch(() => notify('钢琴音色加载失败', '请刷新页面，或点击音色状态重试。', true));
+    }
     if (s.mode !== 'practice' || !running.current) return;
     const group = s.score.groups[groupIndex.current];
     if (!group) return;
     const expectedNotes = group.notes.filter(n => s.hand === 'both' || n.hand === (s.hand === 'right' ? 1 : 2));
     const correct = expectedNotes.some(n => n.midi === note.midi);
-    stats.current.attempts++; setAttempts(a => a + 1);
-    if (correct) { stats.current.hits++; setHits(h => h + 1); setFeedback('correct'); }
+    if (!correct || !recent.current.has(note.midi)) { stats.current.attempts++; setAttempts(a => a + 1); }
+    if (correct) { if (!recent.current.has(note.midi)) { stats.current.hits++; setHits(h => h + 1); } setFeedback('correct'); }
     else setFeedback('wrong');
-    const now = performance.now(); recent.current.set(note.midi, now);
-    const played = new Set([...recent.current].filter(([, t]) => now - t < 600).map(([n]) => n));
+    recent.current.set(note.midi, performance.now());
+    // A rolled chord may be slow, but released keys must never complete it later.
+    const played = new Set([...recent.current.keys()].filter(n => held.current.has(n)));
     if (correct && s.follow && matchGroup(group, played, s.hand)) {
       recent.current.clear();
       let next = groupIndex.current + 1;
@@ -126,17 +148,22 @@ export default function App() {
       }
       groupIndex.current = next;
       const b = s.score.groups[next].beat;
-      transport.current = {beat: b, startBeat: b, started: performance.now()}; setBeat(b);
+      transport.current = {beat: b, startBeat: b, started: audio.current.now()}; setBeat(b);
     }
   }, [notify]);
-  const onOff = useCallback((midi: number) => { held.current.delete(midi); setActive(new Set(held.current)); audio.current.noteOff(midi); }, []);
+  const onOff = useCallback((midi: number, sustained = false) => { held.current.delete(midi); recent.current.delete(midi); setActive(new Set(held.current)); if (!sustained) audio.current.noteOff(midi); }, []);
   const keyboardDown = useCallback((midi: number) => onNote({midi, velocity: .7, cents: 0, source: 'keyboard'}), [onNote]);
   const midi = useMidi(onNote, onOff);
   const mic = useMicrophone(onNote, onOff);
 
   const play = useCallback(async () => {
     if (running.current) { pause(); return; }
-    try { await audio.current.ready(); } catch { notify('无法启动音频', '请检查浏览器的声音权限。', true); return; }
+    const request = ++playRequest.current;
+    setStartingAudio(true);
+    try { await audio.current.ready(); }
+    catch { if (request === playRequest.current) notify('钢琴音色加载失败', '请检查连接后重试，并允许浏览器播放声音。', true); return; }
+    finally { if (request === playRequest.current) setStartingAudio(false); }
+    if (request !== playRequest.current) return;
     let b = transport.current.beat;
     if (b >= state.current.score.beats - .01) { seek(0); b = 0; setHits(0); setAttempts(0); }
     if (state.current.mode === 'practice') {
@@ -144,44 +171,56 @@ export default function App() {
       if (i < 0) i = 0;
       groupIndex.current = i; b = state.current.score.groups[i].beat; setBeat(b); setPracticeStarted(true);
     }
-    transport.current = {beat: b, startBeat: b, started: performance.now()};
+    transport.current = {beat: b, startBeat: b, started: audio.current.now()};
+    if (state.current.mode==='listen' || !state.current.follow) {
+      const player=new ScoreTransport(audio.current,state.current.score,state.current.tempo,state.current.hand,state.current.mode==='listen');
+      player.loop=state.current.loop; player.metronome=state.current.metronome;
+      sequencer.current=player; player.start(b);
+    }
     running.current = true; setPlaying(true);
   }, [notify, pause, seek]);
 
   useEffect(() => {
     if (!playing) return;
-    let frame = 0, lastScheduled = transport.current.beat - .002, lastClick = Math.ceil(transport.current.beat) - 1;
-    const tick = () => {
+    let frame=0, nextClick=0, pulse=0, clickTempo=0, clicking=false;
+    const schedule=()=>{
+      const player=sequencer.current;
       if (!running.current) return;
-      const s = state.current;
-      if (s.mode === 'practice' && s.follow) { frame = requestAnimationFrame(tick); return; }
-      const b = transport.current.startBeat + (performance.now() - transport.current.started) / 1000 * s.tempo / 60;
-      if (b >= s.score.beats) {
-        if (s.loop) { seek(0); lastScheduled = -.002; lastClick = -1; frame = requestAnimationFrame(tick); return; }
-        setBeat(s.score.beats); transport.current.beat = s.score.beats; pause();
-        if (s.mode === 'practice') saveSessionRef.current(); return;
+      if (!player) {
+        const s=state.current;
+        if (s.metronome!==clicking || s.tempo!==clickTempo) {
+          audio.current.stopPlayback(); nextClick=audio.current.now()+.035; pulse=0; clicking=s.metronome; clickTempo=s.tempo;
+        }
+        if (clicking) {
+          const bar=s.score.bars[s.score.groups[groupIndex.current]?.measure-1] || s.score.bars[0];
+          const step=60/s.tempo*4/bar.beatType;
+          if(nextClick<audio.current.now()) nextClick=audio.current.now()+.01;
+          while(nextClick<audio.current.now()+.35) {audio.current.click(pulse%bar.beats===0,nextClick); nextClick+=step;pulse++;}
+        }
+        return;
       }
-      // Reset scheduler after a user seek or a tempo change.
-      if (Math.abs(transport.current.beat - lastScheduled) > .3) lastScheduled = transport.current.beat - .002;
-      if (s.mode === 'listen') {
-        s.score.notes.filter(n => n.beat > lastScheduled && n.beat <= b && (s.hand === 'both' || n.hand === (s.hand === 'right' ? 1 : 2))).forEach(n => audio.current.noteOn(n.midi, n.velocity, n.duration * 60 / s.tempo * .92));
-      } else {
-        groupIndex.current = Math.max(0, s.score.groups.findLastIndex(g => g.beat <= b));
-      }
-      if (s.metronome && Math.floor(b) !== lastClick) { audio.current.click(Math.floor(b) % Number(s.score.time.split('/')[0]) === 0); lastClick = Math.floor(b); }
-      lastScheduled = b; transport.current.beat = b; setBeat(b);
-      frame = requestAnimationFrame(tick);
+      player.loop=state.current.loop; player.metronome=state.current.metronome; player.pump();
+      if (!player.running) { transport.current.beat=player.beat; setBeat(player.beat); running.current=false; setPlaying(false); if(state.current.mode==='practice') saveSessionRef.current(); }
     };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [playing, pause, seek]);
+    const paint=()=>{
+      if (!running.current) return;
+      const player=sequencer.current;
+      if (player) {
+        const b=player.beat; transport.current.beat=b; setBeat(b);
+        if(state.current.mode==='practice') groupIndex.current=Math.max(0,state.current.score.groups.findLastIndex(g=>g.beat<=b));
+      }
+      frame=requestAnimationFrame(paint);
+    };
+    const timer=setInterval(schedule,25); frame=requestAnimationFrame(paint);
+    return ()=>{clearInterval(timer); cancelAnimationFrame(frame);};
+  }, [playing]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => { if (e.code === 'Space' && !(e.target as HTMLElement).matches('input,select,textarea,button') && !modal && page === 'practice') { e.preventDefault(); void play(); } };
     window.addEventListener('keydown', key); return () => window.removeEventListener('keydown', key);
   }, [play, modal, page]);
   useEffect(() => () => { uploadedJob.current++; audio.current.stop(); }, []);
 
-  const changeTempo = (t: number) => { transport.current.startBeat = transport.current.beat; transport.current.started = performance.now(); setTempo(Math.max(30, Math.min(200, t))); };
+  const changeTempo = (t: number) => { const bpm=Math.max(30,Math.min(200,t)); sequencer.current?.setTempo(bpm); setTempo(bpm); };
   const loadScore = (xml: string, add = true, name?: string) => {
     const parsed = parseScore(xml);
     if (parsed.title === '未命名乐谱' && name) parsed.title = name.replace(/\.(pdf|xml|musicxml|mxl)$/i, '');
@@ -268,7 +307,7 @@ export default function App() {
               <div className="score-toolbar"><div className="mode-tabs"><button className={mode === 'listen' ? 'active' : ''} onClick={() => changeMode('listen')}><Headphones size={14}/>试听模式</button><button className={mode === 'practice' ? 'active' : ''} onClick={() => changeMode('practice')}><KeyboardMusic size={14}/>跟弹模式</button></div><div className="score-zoom"><IconButton icon={Minus} label="缩小乐谱" onClick={() => setZoom(z => Math.max(.5, +(z-.1).toFixed(2)))}/><span>{Math.round(zoom*100)}%</span><IconButton icon={Plus} label="放大乐谱" onClick={() => setZoom(z => Math.min(1.5, +(z+.1).toFixed(2)))}/></div></div>
               <div className="score-scroll"><div className="score-paper"><div className="sheet-heading"><span>PIANO STUDY / {score === initialScore ? '001' : String(score.measures).padStart(3, '0')}</span><h3>{score.title}</h3><p>{score.composer}</p></div><ScoreView score={score} beat={beat} zoom={zoom} follow={follow} onError={s => notify('乐谱显示遇到问题', s, true)}/><div className="sheet-footer"><span>P&NO STUDIO</span><span>{score.measures} MEASURES · {score.time}</span><span>01</span></div></div></div>
               <div className="score-progress"><span>{playing && mode === 'practice' && follow ? '等待你的下一个音符' : mode === 'listen' ? '跟随光标，听见乐谱' : '准备好后，按下开始'}</span><span>第 <strong>{Math.min(currentGroup.measure, score.measures)}</strong> / {score.measures} 小节</span></div>
-              <div className="transport"><div className="transport-seek"><span>{formatTime(beat*60/tempo)}</span><input aria-label="播放进度" type="range" min="0" max={score.beats} step="0.01" value={beat} onChange={e => seek(+e.target.value)} style={{'--progress': `${beat/score.beats*100}%`} as React.CSSProperties}/><span>{formatTime(durationSeconds)}</span></div><div className="transport-controls"><div className="transport-left"><IconButton icon={Repeat2} label="循环播放" onClick={() => setLoop(!loop)} active={loop}/><IconButton icon={RotateCcw} label="从头开始" onClick={reset}/></div><div className="main-transport"><IconButton icon={ArrowLeft} label="上一小节" onClick={() => seek(score.groups.find(g => g.measure === Math.max(1,currentGroup.measure-1))?.beat || 0)}/><button className="play-button" aria-label={playing ? '暂停' : mode === 'listen' ? '播放乐谱' : '开始跟弹'} onClick={() => void play()}>{playing ? <Pause size={20} fill="currentColor"/> : <Play size={20} fill="currentColor"/>}</button><IconButton icon={ArrowRight} label="下一小节" onClick={() => seek(score.groups.find(g => g.measure === currentGroup.measure+1)?.beat ?? score.beats)}/></div><div className="volume-control"><Volume2 size={16}/><input aria-label="播放音量" type="range" min="0" max="1" step=".01" value={volume} onChange={e => setVolume(+e.target.value)}/></div></div><span className="space-tip">SPACE <span>播放 / 暂停</span></span></div>
+              <div className="transport"><div className="transport-seek"><span>{formatTime(beat*60/tempo)}</span><input aria-label="播放进度" type="range" min="0" max={score.beats} step="0.01" value={beat} onChange={e => seek(+e.target.value)} style={{'--progress': `${beat/score.beats*100}%`} as React.CSSProperties}/><span>{formatTime(durationSeconds)}</span></div><div className="transport-controls"><div className="transport-left"><IconButton icon={Repeat2} label="循环播放" onClick={() => setLoop(!loop)} active={loop}/><IconButton icon={RotateCcw} label="从头开始" onClick={reset}/></div><div className="main-transport"><IconButton icon={ArrowLeft} label="上一小节" onClick={() => seek(score.groups.find(g => g.measure === Math.max(1,currentGroup.measure-1))?.beat || 0)}/><button className="play-button" disabled={startingAudio} aria-label={startingAudio ? '正在加载钢琴音色' : playing ? '暂停' : mode === 'listen' ? '播放乐谱' : '开始跟弹'} onClick={() => void play()}>{startingAudio ? <LoaderCircle size={20} className="spin"/> : playing ? <Pause size={20} fill="currentColor"/> : <Play size={20} fill="currentColor"/>}</button><IconButton icon={ArrowRight} label="下一小节" onClick={() => seek(score.groups.find(g => g.measure === currentGroup.measure+1)?.beat ?? score.beats)}/></div><div className="volume-control"><Volume2 size={16}/><input aria-label="播放音量" type="range" min="0" max="1" step=".01" value={volume} onChange={e => setVolume(+e.target.value)}/></div></div><span className="space-tip">SPACE <span>播放 / 暂停</span></span></div>
             </section>
 
             {!fullscreen && <aside className="practice-side">
@@ -277,13 +316,13 @@ export default function App() {
                 {inputMode === 'midi' ? <><p className="device-description">让你的琴键，与乐谱相连</p><p className="muted device-detail">使用 USB 连接 MIDI 键盘或数码钢琴</p>{midi.devices.length > 0 && <div className="select-wrap"><select aria-label="选择 MIDI 设备" value={midi.selected} onChange={e => midi.select(e.target.value)}>{midi.devices.map(d => <option value={d.id} key={d.id}>{d.name}</option>)}</select><ChevronDown size={13}/></div>}<button className={`button connect-button ${midi.connected ? 'connected-button' : ''}`} onClick={() => void midi.connect()}>{midi.connected ? <CheckCheck size={15}/> : <Usb size={15}/>} {midi.connected ? '设备已就绪 · 重新检测' : '连接 MIDI 设备'}{!midi.connected && <ArrowRight size={14}/>}</button>{midi.error && <p className="inline-error">{midi.error}</p>}<div className="compatibility"><i/>支持 Chrome / Edge 浏览器</div></> : <><p className="device-description">听见你弹下的每一个音</p><p className="muted device-detail">单音音高检测 · 建议佩戴耳机</p><button className="button connect-button" onClick={() => mic.active ? mic.stop() : void mic.start()}><Mic size={15}/>{mic.active ? '关闭麦克风' : '开启麦克风'}</button>{mic.error && <p className="inline-error">{mic.error}</p>}<div className="compatibility"><i/>麦克风仅支持单音，和弦请用 MIDI</div></>}
               </section>
 
-              <section className="card settings-card"><div className="card-heading"><h3>练习设置</h3><SlidersHorizontal size={16}/></div><div className="tempo-label"><span>练习速度</span><div><button aria-label="减慢速度" onClick={() => changeTempo(tempo-5)}><Minus size={12}/></button><strong>{tempo}</strong><small>BPM</small><button aria-label="加快速度" onClick={() => changeTempo(tempo+5)}><Plus size={12}/></button></div></div><input className="tempo-range" aria-label="练习速度" type="range" min="30" max="200" value={tempo} onChange={e => changeTempo(+e.target.value)}/><div className="tempo-ticks"><span>Largo</span><span>Andante</span><span>Allegro</span></div><div className="setting-divider"/><div className="setting-row"><span>乐谱自动跟进 <span className="tiny-info" title="跟弹模式下，弹对当前音符或和弦才前进。">i</span></span><Toggle label="乐谱自动跟进" checked={follow} onChange={() => { pause(); setFollow(!follow); }}/></div><div className="setting-row"><span>节拍器</span><Toggle label="节拍器" checked={metronome} onChange={() => setMetronome(!metronome)}/></div><div className="setting-row hand-row"><span>练习声部</span><div className="hand-tabs">{([{id:'both',label:'双手'},{id:'right',label:'右手'},{id:'left',label:'左手'}] as const).map(h => <button className={hand === h.id ? 'active' : ''} key={h.id} onClick={() => {pause(); setHand(h.id); recent.current.clear();}}>{h.label}</button>)}</div></div></section>
+              <section className="card settings-card"><div className="card-heading"><h3>练习设置</h3><SlidersHorizontal size={16}/></div><div className="tempo-label"><span>练习速度</span><div><button aria-label="减慢速度" onClick={() => changeTempo(tempo-5)}><Minus size={12}/></button><strong>{tempo}</strong><small>BPM</small><button aria-label="加快速度" onClick={() => changeTempo(tempo+5)}><Plus size={12}/></button></div></div><input className="tempo-range" aria-label="练习速度" type="range" min="30" max="200" value={tempo} onChange={e => changeTempo(+e.target.value)}/><div className="tempo-ticks"><span>Largo</span><span>Andante</span><span>Allegro</span></div><div className="setting-divider"/><div className="setting-row"><span>乐谱自动跟进 <span className="tiny-info" title="跟弹模式下，弹对当前音符或和弦才前进，跟弹速度由你决定；BPM 用于试听和定速练习。">i</span></span><Toggle label="乐谱自动跟进" checked={follow} onChange={() => { pause(); setFollow(!follow); }}/></div><div className="setting-row"><span>节拍器</span><Toggle label="节拍器" checked={metronome} onChange={() => setMetronome(!metronome)}/></div><div className="setting-row hand-row"><span>练习声部</span><div className="hand-tabs">{([{id:'both',label:'双手'},{id:'right',label:'右手'},{id:'left',label:'左手'}] as const).map(h => <button className={hand === h.id ? 'active' : ''} key={h.id} onClick={() => {pause(); setHand(h.id); recent.current.clear();}}>{h.label}</button>)}</div></div></section>
 
               <section className="card feedback-card"><div className="card-heading"><h3>实时反馈</h3><span className={`live-indicator ${active.size ? 'receiving' : ''}`}><i/>LIVE</span></div><div className={`pitch-display ${feedback}`}><AudioLines size={23}/><strong>{inputMode === 'mic' && mic.pitch ? noteName(mic.pitch.midi) : latest ? noteName(latest.midi) : '—'}</strong><span>{inputMode === 'mic' && mic.pitch ? `${mic.pitch.cents > 0 ? '+' : ''}${mic.pitch.cents} cents · A4 = 440 Hz` : latest ? latest.source === 'midi' ? 'MIDI 精确音高' : '屏幕 / 电脑键盘输入' : '等待琴键输入'}</span></div><div className="feedback-stats"><div><span>音符准确率</span><strong>{accuracy === null ? '—' : `${accuracy}`}<small>{accuracy === null ? '' : '%'}</small></strong></div><div><span>正确音符</span><strong>{hits}<small> / {attempts}</small></strong></div></div><div className={`feedback-message ${feedback}`}>{feedback === 'correct' ? <><Check size={13}/>弹得很好，继续下一个音符</> : feedback === 'wrong' ? <><Music2 size={13}/>再试试亮起的琴键</> : <><span className="little-dot"/>切换跟弹模式，记录你的每个音符</>}</div></section>
             </aside>}
           </div>
 
-          <section className="keyboard-panel"><div className="keyboard-heading"><div><KeyboardMusic size={18}/><h3>你的琴键</h3><span>弹奏，从这里开始</span></div><div className="keyboard-legend"><span><i className="legend-expected"/>待弹音符</span><span><i className="legend-playing"/>正在弹奏</span><button onClick={() => setMonitor(!monitor)} className={!monitor ? 'muted-monitor' : ''}><Volume2 size={14}/>{monitor ? '监听已开启' : '监听已关闭'}</button></div></div><Piano active={allActive} expected={mode === 'practice' ? expected : new Set()} onDown={keyboardDown} onUp={onOff}/><div className="keyboard-footer"><span><span className="keyboard-shortcut">A</span> — <span className="keyboard-shortcut">L</span> 也可以使用电脑键盘试弹</span><span>中央 C <i/> C4</span><span>{practiceStarted && playing ? '专注当下，慢慢弹。' : 'MUSIC STARTS WITH YOU.'}</span></div></section>
+          <section className="keyboard-panel"><div className="keyboard-heading"><div><KeyboardMusic size={18}/><h3>你的琴键</h3><span>弹奏，从这里开始</span></div><div className="keyboard-legend"><button className={`piano-sound-status ${pianoState.status}`} aria-label={pianoState.status === 'error' ? '重新加载钢琴音色' : '钢琴音色状态'} disabled={pianoState.status !== 'error'} onClick={() => void audio.current.preload().catch(() => notify('钢琴音色加载失败', '请检查连接后重试。', true))}>{pianoState.status === 'loading' ? <LoaderCircle size={12} className="spin"/> : <Music2 size={12}/>}<span>{pianoState.status === 'ready' ? 'Steinway 大钢琴' : pianoState.status === 'error' ? '音色加载失败 · 重试' : `钢琴音色加载中 ${pianoState.total ? Math.round(pianoState.loaded / pianoState.total * 100) : 0}%`}</span></button><span><i className="legend-expected"/>待弹音符</span><span><i className="legend-playing"/>正在弹奏</span><button onClick={() => setMonitor(!monitor)} className={!monitor ? 'muted-monitor' : ''}><Volume2 size={14}/>{monitor ? '监听已开启' : '监听已关闭'}</button></div></div><Piano enabled={!modal} active={allActive} expected={mode === 'practice' ? expected : new Set()} onDown={keyboardDown} onUp={onOff}/><div className="keyboard-footer"><span><span className="keyboard-shortcut">A</span> — <span className="keyboard-shortcut">L</span> 也可以使用电脑键盘试弹</span><span>中央 C <i/> C4</span><span>{practiceStarted && playing ? '专注当下，慢慢弹。' : 'MUSIC STARTS WITH YOU.'}</span></div></section>
           <footer className="page-footer"><span><span className="footer-dot"/> 给练习一点时间，音乐会给你答案。</span><span>POWERED BY OPEN SOURCE <b>↗</b></span></footer>
         </>}
 
@@ -296,7 +335,7 @@ export default function App() {
     {notice && <div className={`toast ${notice.error ? 'error' : ''}`} role={notice.error ? 'alert' : 'status'}><span className="toast-icon">{notice.error ? <CircleHelp size={19}/> : <Check size={19}/>}</span><div><strong>{notice.title}</strong>{notice.detail && <p>{notice.detail}</p>}</div><button aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16}/></button></div>}
     {modal && <div className="modal-backdrop" onMouseDown={e => {if (e.target === e.currentTarget && !uploading) setModal(null);}}><section ref={dialog} className={`modal ${modal === 'help' ? 'help-modal' : ''}`} role="dialog" aria-modal="true" aria-labelledby="modal-title"><button className="modal-close icon-btn" aria-label="关闭窗口" disabled={uploading} onClick={() => setModal(null)}><X size={20}/></button>
       {modal === 'upload' && <><div className="modal-eyebrow">BRING YOUR OWN MUSIC</div><h2 id="modal-title">下一首，想弹什么？</h2><p className="modal-description">导入你的钢琴谱，让纸上的音符响起来。</p><div className={`dropzone ${dragOver ? 'drag-over' : ''} ${uploading ? 'processing' : ''}`} onDragOver={e => {e.preventDefault(); setDragOver(true);}} onDragLeave={() => setDragOver(false)} onDrop={e => {e.preventDefault(); setDragOver(false); void importFile(e.dataTransfer.files[0]);}}>{uploading ? <><LoaderCircle size={34} className="spin"/><strong>{uploadStatus}</strong><p>识谱需要一点时间，请保持页面打开</p>{pdfPreview && <img className="pdf-thumbnail" src={pdfPreview} alt="上传的 PDF 首页预览"/>}</> : <><div className="upload-file-icon"><FilePlus2 size={32}/></div><strong>将乐谱拖放到这里</strong><p>PDF、MusicXML 或 MXL · 最大 20 MB</p><button className="button primary" onClick={() => fileInput.current?.click()}><Upload size={16}/>选择文件</button></>}</div><div className="upload-notes"><p><FileText size={16}/><span><strong>PDF 自动识谱</strong>适合清晰的印刷谱；扫描质量会影响识别结果。</span></p><p><FileMusic size={16}/><span><strong>MusicXML 直接打开</strong>支持 MuseScore、Finale 等软件导出的乐谱。</span></p></div><div className={`engine-status ${engine ? 'ready' : ''}`}><i/>{engine === null ? '识谱服务未连接，请确认后端已启动' : engine ? 'Audiveris 识谱引擎已就绪 · 文件在本地处理' : 'PDF 引擎未安装 · 运行 npm run setup:omr 完成配置'}</div></>}
-      {modal === 'help' && <><div className="modal-eyebrow">MAKE YOURSELF AT HOME</div><h2 id="modal-title">属于你的练习节奏。</h2><p className="modal-description">从一份乐谱，到一段音乐，只要三步。</p><div className="help-steps"><div><span>01</span><div><h3>打开乐谱，先听一听</h3><p>导入你拥有的 PDF，自动识别为音符；或直接打开 MusicXML / MXL。点击播放，也可以导出 MIDI。</p></div></div><div><span>02</span><div><h3>连接琴键，开始跟弹</h3><p>使用 Chrome / Edge，通过 USB 连接钢琴并授权 MIDI。没有设备？用屏幕琴键，或电脑键盘 A–L 试弹。</p></div></div><div><span>03</span><div><h3>弹对一个音，再前进一步</h3><p>切换跟弹模式并点击开始。自动跟进会等待正确音符；和弦需在 600ms 内弹齐。麦克风只识别单音，建议练习右手旋律。</p></div></div></div><div className="help-footnote"><Sparkles size={18}/><p>内置内容为基础五指练习。PDF 识谱可能有误；反复记号暂按书面顺序播放，复杂节奏请核对转换结果。</p></div><button className="button primary wide" onClick={() => setModal(null)}>开始我的练习 <ArrowRight size={16}/></button><div className="open-source-links">基于 <a href="https://github.com/opensheetmusicdisplay/opensheetmusicdisplay" target="_blank" rel="noreferrer">OSMD</a> · <a href="https://github.com/Audiveris/audiveris" target="_blank" rel="noreferrer">Audiveris</a> · <a href="https://github.com/ianprime0509/pitchy" target="_blank" rel="noreferrer">Pitchy</a> 构建</div></>}
+      {modal === 'help' && <><div className="modal-eyebrow">MAKE YOURSELF AT HOME</div><h2 id="modal-title">属于你的练习节奏。</h2><p className="modal-description">从一份乐谱，到一段音乐，只要三步。</p><div className="help-steps"><div><span>01</span><div><h3>打开乐谱，先听一听</h3><p>导入你拥有的 PDF，自动识别为音符；或直接打开 MusicXML / MXL。点击播放，也可以导出 MIDI。</p></div></div><div><span>02</span><div><h3>连接琴键，开始跟弹</h3><p>使用 Chrome / Edge，通过 USB 连接钢琴并授权 MIDI。没有设备？用屏幕琴键，或电脑键盘 A–L 试弹。</p></div></div><div><span>03</span><div><h3>弹对一个音，再前进一步</h3><p>切换跟弹模式并点击开始。自动跟进会等待正确音符；和弦需同时按住目标音，可逐键按下；松开后不再计入当前和弦。麦克风只识别单音，建议练习右手旋律。</p></div></div></div><div className="help-footnote"><Sparkles size={18}/><p>内置内容为基础五指练习。PDF 识谱可能有误；反复记号暂按书面顺序播放，复杂节奏请核对转换结果。</p></div><button className="button primary wide" onClick={() => setModal(null)}>开始我的练习 <ArrowRight size={16}/></button><div className="open-source-links">基于 <a href="https://github.com/opensheetmusicdisplay/opensheetmusicdisplay" target="_blank" rel="noreferrer">OSMD</a> · <a href="https://github.com/Audiveris/audiveris" target="_blank" rel="noreferrer">Audiveris</a> · <a href="https://github.com/ianprime0509/pitchy" target="_blank" rel="noreferrer">Pitchy</a> 构建</div></>}
       {modal === 'settings' && <><div className="modal-eyebrow">YOUR SPACE, YOUR WAY</div><h2 id="modal-title">音乐空间设置</h2><p className="modal-description">所有乐谱和练习记录都保存在当前浏览器。</p><div className="setting-row"><span>琴键声音监听</span><Toggle label="琴键声音监听" checked={monitor} onChange={() => setMonitor(!monitor)}/></div><div className="setting-row"><span>播放音量</span><input aria-label="设置播放音量" type="range" min="0" max="1" step=".01" value={volume} onChange={e => setVolume(+e.target.value)}/></div><div className="settings-export"><FileMusic size={22}/><div><strong>备份当前乐谱</strong><p>导出 MusicXML，保留可编辑的音符。</p></div><button className="button outline" onClick={() => download(new Blob([score.xml], {type:'application/xml'}), `${score.title}.musicxml`)}>导出</button></div><div className="engine-status"><i/>音频基准 A4 = 440 Hz · MIDI 支持延音踏板</div></>}
     </section></div>}
   </div>;
